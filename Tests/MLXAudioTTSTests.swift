@@ -16,6 +16,7 @@
 //    2>&1 | grep --color=never -E '(Suite.*started|Test test.*started|passed after|failed after|TEST SUCCEEDED|TEST FAILED|Suite.*passed|Test run)'
 
 import Testing
+import XCTest
 import MLX
 import Metal
 import MLXLMCommon
@@ -2316,5 +2317,97 @@ struct KokoroMultilingualProcessorTests {
         try await processor.prepare(for: "en-us")
         try await processor.prepare(for: "en-gb")
         try await processor.prepare(for: "en")
+    }
+}
+
+// MARK: - Higgs streaming
+
+final class HiggsStreamingTests: XCTestCase {
+    /// Fake vocoder: frame t becomes `hop` samples of value t + 1, so any
+    /// dropped, duplicated or misplaced frame shows up in the joined output.
+    private func fakeDecode(hop: Int) -> (Int, Int) -> [Float] {
+        { start, end in (start ..< end).flatMap { [Float](repeating: Float($0 + 1), count: hop) } }
+    }
+
+    func testStreamedPiecesJoinToTheWholeUtterance() {
+        let hop = 960, total = 137
+        var emitter = HiggsStreamEmitter(streamFrames: 25, contextFrames: 12, sampleRate: 24_000)
+        var pieces: [[Float]] = []
+        for available in 0 ... total {
+            if let p = emitter.take(availableFrames: available, final: false, decode: fakeDecode(hop: hop)) {
+                pieces.append(p)
+            }
+        }
+        if let p = emitter.take(availableFrames: total, final: true, decode: fakeDecode(hop: hop)) {
+            pieces.append(p)
+        }
+        XCTAssertGreaterThan(pieces.count, 3, "should stream several pieces, not one")
+        let joined = pieces.flatMap { $0 }
+        XCTAssertEqual(joined.count, total * hop)
+        // Past the 30 ms fade-in and before the 15 ms fade-out, every sample
+        // must be exactly its frame's value.
+        for i in 720 ..< joined.count - 360 {
+            XCTAssertEqual(joined[i], Float(i / hop + 1), "sample \(i)")
+            if joined[i] != Float(i / hop + 1) { break }
+        }
+        XCTAssertEqual(joined.first, 0)
+        XCTAssertEqual(joined.last ?? 1, 0, accuracy: 1)
+    }
+
+    func testEachWindowCarriesContextBeyondItsSpan() {
+        var windows: [(Int, Int)] = []
+        var emitter = HiggsStreamEmitter(streamFrames: 25, contextFrames: 12, sampleRate: 24_000)
+        for available in 0 ... 100 {
+            _ = emitter.take(availableFrames: available, final: false) { s, e in
+                windows.append((s, e)); return [Float](repeating: 0, count: (e - s) * 960)
+            }
+        }
+        // Each streamed window waits for 12 frames of right context.
+        XCTAssertEqual(windows.first?.0, 0)
+        XCTAssertEqual(windows.first?.1, 37)
+        XCTAssertEqual(windows.dropFirst().first?.0, 13)
+    }
+
+    func testNoStreamingDecodesOnceAtTheEnd() {
+        var calls = 0
+        var emitter = HiggsStreamEmitter(streamFrames: .max, contextFrames: 12, sampleRate: 24_000)
+        for available in 0 ... 300 {
+            XCTAssertNil(emitter.take(availableFrames: available, final: false) { _, _ in calls += 1; return [] })
+        }
+        let out = emitter.take(availableFrames: 300, final: true) { s, e in
+            calls += 1; return [Float](repeating: 1, count: (e - s) * 960)
+        }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(out?.count, 300 * 960)
+    }
+
+    func testUnpunctuatedTextIsClosedSoTheModelStops() {
+        XCTAssertEqual(HiggsAudioModel.withTerminalPunctuation("on those trends"), "on those trends.")
+        XCTAssertEqual(HiggsAudioModel.withTerminalPunctuation("Done!  \n"), "Done!")
+        XCTAssertEqual(HiggsAudioModel.withTerminalPunctuation("He said “stop.”"), "He said “stop.”")
+        XCTAssertEqual(HiggsAudioModel.withTerminalPunctuation("(see Figure 2)"), "(see Figure 2).")
+    }
+
+    func testRowBudgetScalesWithSpokenTextOnly() {
+        let plain = HiggsAudioModel.rowBudget(for: String(repeating: "a", count: 140))
+        XCTAssertEqual(plain, (140 / 7 + 3) * 25)
+        let tagged = HiggsAudioModel.rowBudget(for: "<|emotion:happy|> " + String(repeating: "a", count: 139))
+        XCTAssertEqual(tagged, plain)
+    }
+
+    func testStopTrackerMatchesDelayedSamplerRules() {
+        let eoc: Int32 = 1025
+        var tracker = HiggsStopTracker(numCodebooks: 8, eocId: eoc)
+        // EOC during the 8 delay rows is ignored.
+        for _ in 0 ..< 8 { tracker.observe(firstCode: eoc) }
+        XCTAssertFalse(tracker.done)
+        tracker.observe(firstCode: 5)
+        XCTAssertFalse(tracker.done)
+        // EOC on codebook 0, then 6 more rows drain the remaining codebooks.
+        tracker.observe(firstCode: eoc)
+        for _ in 0 ..< 5 { tracker.observe(firstCode: 0); XCTAssertFalse(tracker.done) }
+        tracker.observe(firstCode: 0)
+        XCTAssertTrue(tracker.done)
+        XCTAssertEqual(tracker.rows, 16)
     }
 }

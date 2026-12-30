@@ -62,16 +62,17 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift.git", .upToNextMajor(from: "0.30.6")),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", .upToNextMajor(from: "3.31.3")),
-        .package(url: "https://github.com/huggingface/swift-transformers.git", .upToNextMajor(from: "1.1.6")),
-        // Xet is opt-in via an SPM trait. Without it, multi-gigabyte shards go
-        // through a single URLSession download that times out on slow links;
-        // with it, the Hub client fetches chunked CAS objects in parallel and
-        // resumes cleanly.
-        .package(
-            url: "https://github.com/huggingface/swift-huggingface.git",
-            .upToNextMajor(from: "0.8.1"),
-            traits: ["Xet"]
-        )
+        .package(url: "https://github.com/huggingface/swift-transformers.git", .upToNextMajor(from: "1.3.5")),
+        // 1.0.1 is the first release that streams into `<etag>.incomplete`, so
+        // an interrupted multi-gigabyte download resumes. Before 0.10 it also
+        // reported no progress on Apple platforms. Its own Xet trait stays off:
+        // it never applies to Hub-cache downloads, so XetTransfer does those.
+        .package(url: "https://github.com/huggingface/swift-huggingface.git", .upToNextMajor(from: "1.0.1")),
+        .package(url: "https://github.com/huggingface/swift-xet.git", .upToNextMajor(from: "1.1.3")),
+        // Used by swift-huggingface. From 1.4 it compiles against AsyncHTTPClient
+        // whenever that module is around, which Xet makes it, without declaring
+        // the dependency, and Xcode doesn't pass on the trait that would.
+        .package(url: "https://github.com/mattt/EventSource.git", "1.0.0" ..< "1.4.0"),
     ],
     targets: [
         // MARK: - MLXAudioCore
@@ -81,6 +82,8 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "Xet", package: "swift-xet"),
+                .product(name: "EventSource", package: "EventSource"),
             ],
             path: "Sources/MLXAudioCore",
             swiftSettings: [

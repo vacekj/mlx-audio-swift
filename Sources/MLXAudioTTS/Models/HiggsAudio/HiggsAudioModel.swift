@@ -9,9 +9,9 @@
 //  embedded prompt, then autoregressively samples delayed 8-codebook rows
 //  which are reverse-delayed and vocoded to a 24 kHz waveform.
 //
-//  Ported from mlx_audio/tts/models/higgs_audio_v3 (Python). Zero-shot
-//  synthesis is fully supported; the reference-audio encode path (voice
-//  cloning) is not yet ported.
+//  Ported from mlx_audio/tts/models/higgs_audio_v3 (Python). Supports
+//  zero-shot synthesis and voice cloning; audio streams out while frames
+//  are still being sampled.
 //
 
 import Foundation
@@ -28,9 +28,9 @@ final class HiggsAttention: Module {
     let args: HiggsAudioTextConfig
     let scale: Float
 
-    @ModuleInfo(key: "q_proj") var wq: Linear
-    @ModuleInfo(key: "k_proj") var wk: Linear
-    @ModuleInfo(key: "v_proj") var wv: Linear
+    /// q/k/v projections fused into one matmul (concatenated at load), so
+    /// each decode step launches one kernel instead of three.
+    @ModuleInfo(key: "qkv_proj") var wqkv: Linear
     @ModuleInfo(key: "o_proj") var wo: Linear
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
@@ -42,9 +42,7 @@ final class HiggsAttention: Module {
         let dim = args.hiddenSize
         let headDim = args.headDim
         self.scale = pow(Float(headDim), -0.5)
-        self._wq.wrappedValue = Linear(dim, args.attentionHeads * headDim, bias: false)
-        self._wk.wrappedValue = Linear(dim, args.kvHeads * headDim, bias: false)
-        self._wv.wrappedValue = Linear(dim, args.kvHeads * headDim, bias: false)
+        self._wqkv.wrappedValue = Linear(dim, (args.attentionHeads + 2 * args.kvHeads) * headDim, bias: false)
         self._wo.wrappedValue = Linear(args.attentionHeads * headDim, dim, bias: false)
         self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.rmsNormEps)
         self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.rmsNormEps)
@@ -54,9 +52,12 @@ final class HiggsAttention: Module {
     func callAsFunction(_ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = wq(x)
-        var keys = wk(x)
-        var values = wv(x)
+        let qSize = args.attentionHeads * args.headDim
+        let kvSize = args.kvHeads * args.headDim
+        let qkv = wqkv(x)
+        var queries = qkv[.ellipsis, ..<qSize]
+        var keys = qkv[.ellipsis, qSize ..< (qSize + kvSize)]
+        var values = qkv[.ellipsis, (qSize + kvSize)...]
 
         queries = qNorm(queries.reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
         keys = kNorm(keys.reshaped(B, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
@@ -80,18 +81,20 @@ final class HiggsAttention: Module {
 }
 
 final class HiggsMLP: Module {
-    @ModuleInfo(key: "gate_proj") var gate: Linear
+    /// gate and up projections fused into one matmul (concatenated at load).
+    @ModuleInfo(key: "gate_up_proj") var gateUp: Linear
     @ModuleInfo(key: "down_proj") var down: Linear
-    @ModuleInfo(key: "up_proj") var up: Linear
+    let hidden: Int
 
     init(dim: Int, hidden: Int) {
-        self._gate.wrappedValue = Linear(dim, hidden, bias: false)
+        self.hidden = hidden
+        self._gateUp.wrappedValue = Linear(dim, 2 * hidden, bias: false)
         self._down.wrappedValue = Linear(hidden, dim, bias: false)
-        self._up.wrappedValue = Linear(dim, hidden, bias: false)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        let gu = gateUp(x)
+        return down(silu(gu[.ellipsis, ..<hidden]) * gu[.ellipsis, hidden...])
     }
 }
 
@@ -170,6 +173,11 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
     /// Cleared by the caller between unrelated generations.
     public var contextReferences: [(audio: MLXArray, text: String?)] = []
 
+    /// The most bits a weight may take. Checkpoints that use more are packed
+    /// again while loading. nil keeps what a quantized checkpoint has, and
+    /// brings a 16-bit one down to 8.
+    public nonisolated(unsafe) static var maximumBits: Int?
+
     let configuration: HiggsAudioConfig
 
     @ModuleInfo(key: "backbone") var backbone: HiggsBackbone
@@ -230,18 +238,42 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
         language: String?,
         generationParameters: GenerateParameters
     ) -> AsyncThrowingStream<AudioGeneration, Error> {
+        generateStream(
+            text: text, voice: voice, refAudio: refAudio, refText: refText,
+            language: language, generationParameters: generationParameters,
+            streamingInterval: 1.0
+        )
+    }
+
+    /// Streams the waveform while the backbone is still sampling: every
+    /// ``streamingInterval`` seconds of codes are vocoded and yielded, so
+    /// playback can start ~1-2 s in instead of after the whole chunk.
+    public func generateStream(
+        text: String,
+        voice: String?,
+        refAudio: MLXArray?,
+        refText: String?,
+        language: String?,
+        generationParameters: GenerateParameters,
+        streamingInterval: Double
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         let (stream, continuation) = AsyncThrowingStream<AudioGeneration, Error>.makeStream()
         let temp = generationParameters.temperature
         let topK = generationParameters.topK > 0 ? generationParameters.topK : nil
         let maxTokens = generationParameters.maxTokens ?? 2048
+        // <= 0 means "no streaming" (one piece at the end), like other models.
+        let streamFrames = streamingInterval > 0
+            ? max(8, Int((streamingInterval * Double(Self.framesPerSecond)).rounded()))
+            : Int.max
         let task = Task { @Sendable [weak self, continuation] in
             guard let self else { return }
             do {
-                let samples = try await self.generateSamples(
+                _ = try await self.generateSamples(
                     text: text, temperature: temp, topK: topK, maxTokens: maxTokens,
-                    refAudio: refAudio, refText: refText
+                    refAudio: refAudio, refText: refText,
+                    streamFrames: streamFrames,
+                    onAudio: { piece in continuation.yield(.audio(MLXArray(piece))) }
                 )
-                continuation.yield(.audio(MLXArray(samples)))
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)
@@ -287,9 +319,12 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
     /// reading (mirrors the Qwen3-TTS caching strategy).
     private var referenceCodesCache: [ObjectIdentifier: MLXArray] = [:]
 
+    /// Keys/values of the most recent reference prefix (see ``generateSamples``).
+    private var prefixCache: HiggsPrefixCache?
+
     /// Encode a reference waveform into delay-patterned Higgs codes
     /// ``[T + N - 1, N]``. ``refAudio`` is a 1-D waveform at 24 kHz.
-    private func encodeReference(_ refAudio: MLXArray) -> MLXArray {
+    private func encodeReference(_ refAudio: MLXArray) throws -> MLXArray {
         if let cached = referenceCodesCache[ObjectIdentifier(refAudio)] {
             return cached
         }
@@ -298,7 +333,7 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
             wav += [Float](repeating: 0, count: configuration.sampleRate - wav.count)
         }
         let waveform = MLXArray(wav).reshaped([1, -1, 1]).asType(.float32) // [1, T, 1]
-        let codes = codec.encode(waveform)[0].asType(.int32) // [T', 8]
+        let codes = try codec.encode(waveform)[0].asType(.int32) // [T', 8]
         eval(codes)
         let delayed = higgsApplyDelayPattern(
             codes,
@@ -315,7 +350,10 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
     /// Python ``HiggsAudioV3PromptBuilder.build_prompt`` + ``_build_prompt_embeddings``:
     /// ``<|tts|>`` then, per reference, ``[<|ref_text|> refText]? <|ref_audio|>``
     /// followed by the delayed reference codes, then ``<|text|>`` + text + ``<|audio|>``.
-    private func buildPromptEmbeddings(text: String, references: [HiggsReference]) -> MLXArray {
+    /// Returns the prompt embeddings plus the length of the reference prefix
+    /// (everything before the ``<|text|>`` turn), which is identical for every
+    /// chunk read with the same voice.
+    private func buildPromptEmbeddings(text: String, references: [HiggsReference]) -> (embeddings: MLXArray, prefixLength: Int) {
         let placeholder = configuration.audioTokenId // -100
         var ids: [Int] = [ttsTokenId]
         var segments: [(start: Int, codes: MLXArray)] = []
@@ -332,6 +370,7 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
             segments.append((start, ref.delayedCodes))
         }
 
+        let prefixLength = ids.count
         ids.append(textTokenId)
         ids.append(contentsOf: tokenizer!.encode(text: text, addSpecialTokens: false))
         ids.append(audioTokenId)
@@ -354,21 +393,60 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
 
         let nonEmpty = pieces.filter { $0.dim(0) > 0 }
         let full = MLX.concatenated(nonEmpty, axis: 0) // [L, hidden]
-        return full.expandedDimensions(axis: 0) // [1, L, hidden]
+        return (full.expandedDimensions(axis: 0), prefixLength) // [1, L, hidden]
     }
 
     /// Codec round-trip for validation: encode a reference waveform to codes,
     /// then decode it back to a waveform. Used to verify the encode path is
     /// faithful (decode is already exercised by zero-shot synthesis).
-    public func reconstructReference(_ refAudio: MLXArray) -> MLXArray {
-        let delayed = encodeReference(refAudio) // [L, N]
+    public func reconstructReference(_ refAudio: MLXArray) throws -> MLXArray {
+        let delayed = try encodeReference(refAudio) // [L, N]
         let raw = higgsReverseDelayPattern(delayed) // [T, N]
         return codec.decode(raw) // [T*960]
     }
 
     // MARK: - Generation core
 
-    private func generateSamples(text: String, temperature: Float, topK: Int?, maxTokens: Int, refAudio: MLXArray?, refText: String?) async throws -> [Float] {
+    /// Text that ends without sentence punctuation (a heading, a list item)
+    /// often fails to elicit the end-of-audio token and the model keeps
+    /// talking. Closing it with a period makes it stop cleanly.
+    static func withTerminalPunctuation(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let closers: Set<Character> = ["\"", "'", "”", "’", ")", "]", "»"]
+        let core = trimmed.reversed().drop { closers.contains($0) }
+        guard let last = core.first else { return trimmed }
+        let terminal: Set<Character> = [".", "!", "?", "…", ";", ":", "。", "！", "？"]
+        return terminal.contains(last) ? trimmed : trimmed + "."
+    }
+
+    /// Upper bound on sampled rows for a text: generous for slow, expressive
+    /// delivery (~7 characters/s plus 3 s), so a missed end-of-audio token
+    /// costs seconds of babble instead of the full 80 s token limit.
+    /// Inline control tags (`<|emotion:…|>`) are not spoken and don't count.
+    static func rowBudget(for text: String) -> Int {
+        let spoken = text.replacingOccurrences(of: #"<\|[^|]*\|>"#, with: "", options: .regularExpression)
+        let seconds = Double(spoken.count) / 7 + 3
+        return Int(seconds * Double(framesPerSecond))
+    }
+
+    /// Codec frame rate (24 kHz / 960-sample hop).
+    static let framesPerSecond = 25
+
+    /// Frames of codec context decoded on each side of a streamed window and
+    /// then discarded. The acoustic decoder is non-causal, so a window needs
+    /// neighbours to match a whole-utterance decode at its edges.
+    static let streamContextFrames = 12
+
+    private func generateSamples(
+        text: String,
+        temperature: Float,
+        topK: Int?,
+        maxTokens: Int,
+        refAudio: MLXArray?,
+        refText: String?,
+        streamFrames: Int = Int.max,
+        onAudio: (([Float]) -> Void)? = nil
+    ) async throws -> [Float] {
         guard tokenizer != nil else {
             throw AudioGenerationError.modelNotInitialized("Tokenizer not loaded")
         }
@@ -378,76 +456,126 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
         MLXRandom.seed(generationSeed)
 
         var references: [HiggsReference] = []
+        var referenceAudio: [MLXArray] = []
         if let refAudio {
-            references.append(HiggsReference(delayedCodes: encodeReference(refAudio), text: refText))
+            references.append(HiggsReference(delayedCodes: try encodeReference(refAudio), text: refText))
+            referenceAudio.append(refAudio)
         }
         for ctx in contextReferences {
-            references.append(HiggsReference(delayedCodes: encodeReference(ctx.audio), text: ctx.text))
+            references.append(HiggsReference(delayedCodes: try encodeReference(ctx.audio), text: ctx.text))
+            referenceAudio.append(ctx.audio)
         }
-        let promptEmbeds = buildPromptEmbeddings(text: text, references: references)
-        eval(promptEmbeds)
+        let spokenText = Self.withTerminalPunctuation(text)
+        let rowLimit = min(maxTokens, Self.rowBudget(for: spokenText) + configuration.numCodebooks)
+        let (promptEmbeds, prefixLength) = buildPromptEmbeddings(text: spokenText, references: references)
 
         let cache: [KVCache] = (0..<configuration.text.hiddenLayers).map { _ in KVCacheSimple() }
 
-        // Prefill on the embedded prompt; take the last position's hidden state.
-        var hidden = backbone(promptEmbeds, cache: cache) // [1, L, hidden]
+        // The reference turns (clone clip + voice lock) are the same for every
+        // chunk of a reading, so their keys/values are computed once and
+        // reused; each chunk only prefills its own text.
+        let prefixKey = HiggsPrefixKey(
+            audio: referenceAudio.map(ObjectIdentifier.init),
+            texts: references.map(\.text),
+            length: prefixLength
+        )
+        if prefixLength > 0 {
+            if prefixCache?.key != prefixKey {
+                let prefixCaches: [KVCache] = (0..<configuration.text.hiddenLayers).map { _ in KVCacheSimple() }
+                _ = backbone(promptEmbeds[0..., ..<prefixLength, 0...], cache: prefixCaches)
+                let states = prefixCaches.map(\.state)
+                eval(states.flatMap { $0 })
+                prefixCache = HiggsPrefixCache(key: prefixKey, retained: referenceAudio, layers: states)
+            }
+            for (layerCache, kv) in zip(cache, prefixCache!.layers) {
+                _ = layerCache.update(keys: kv[0], values: kv[1])
+            }
+        }
+
+        // Prefill the chunk's own text; take the last position's hidden state.
+        let hidden = backbone(promptEmbeds[0..., prefixLength..., 0...], cache: cache) // [1, S, hidden]
         var lastHidden = hidden[0..., -1, 0...] // [1, hidden]
-        eval(lastHidden)
+        asyncEval(lastHidden)
 
-        var state = HiggsSamplerState(numCodebooks: configuration.numCodebooks)
-        var delayedRows: [MLXArray] = []
-        let limit = maxTokens
+        let n = configuration.numCodebooks
+        let bocId = Int32(configuration.bocTokenId)
+        let positions = MLXArray(Array(0..<n)) // int32 [n]
+        var tracker = HiggsStopTracker(numCodebooks: n, eocId: Int32(configuration.eocTokenId))
+        var rows: [[Int32]] = []
+        var pending: MLXArray? = nil
+        var enqueued = 0
 
-        for _ in 0..<limit {
-            try Task.checkCancellation()
-            let logits = audioLogits(lastHidden)[0] // [N, V]
-            let codes = higgsSamplerStep(
-                logits: logits,
-                state: &state,
-                temperature: temperature,
-                topK: topK,
-                bocId: configuration.bocTokenId,
-                eocId: configuration.eocTokenId
-            ) // [N]
-            delayedRows.append(codes)
-            if state.generationDone { break }
-
-            var nextEmbed = embedAudioCodes(codes) // [1, hidden]
-            nextEmbed = nextEmbed.expandedDimensions(axis: 0) // [1, 1, hidden]
-            hidden = backbone(nextEmbed, cache: cache)
-            lastHidden = hidden[0..., -1, 0...]
-            eval(lastHidden)
+        var emitter = HiggsStreamEmitter(
+            streamFrames: streamFrames,
+            contextFrames: Self.streamContextFrames,
+            sampleRate: configuration.sampleRate
+        )
+        var output: [Float] = []
+        /// Builds the (lazy) waveform for raw frames `[start, end)`.
+        func vocode(_ start: Int, _ end: Int) -> MLXArray {
+            var flat: [Int32] = []
+            flat.reserveCapacity((end - start) * n)
+            for t in start ..< end { for c in 0 ..< n { flat.append(rows[t + c][c]) } }
+            return codec.decode(MLXArray(flat, [end - start, n]))
         }
+        // A window being vocoded on the GPU, collected one step later so the
+        // decode overlaps sampling instead of stalling the queue.
+        var inFlight: (window: HiggsStreamEmitter.Window, wav: MLXArray)? = nil
+        func collect() {
+            guard let job = inFlight else { return }
+            inFlight = nil
+            let piece = emitter.piece(of: job.window, waveform: job.wav.asArray(Float.self))
+            output += piece
+            onAudio?(piece)
+        }
+
+        // Pipelined decode loop: queue row t+1 on the GPU before reading row t
+        // back, so the per-step host sync never leaves the GPU idle. The stop
+        // check is therefore one row behind; the extra row is discarded.
+        while true {
+            try GenerationCheckpoint.pass()
+            var next: MLXArray? = nil
+            if enqueued < rowLimit {
+                let logits = audioLogits(lastHidden)[0] // [N, V]
+                var codes = higgsSampleIndependent(logits, temperature: temperature, topK: topK)
+                if enqueued + 1 < n {
+                    // Delay pattern: codebooks that have not started yet emit BOC.
+                    codes = MLX.where(positions .>= Int32(enqueued + 1), MLXArray(bocId), codes)
+                }
+                let nextEmbed = embedAudioCodes(codes).expandedDimensions(axis: 0) // [1, 1, hidden]
+                lastHidden = backbone(nextEmbed, cache: cache)[0..., -1, 0...]
+                asyncEval(codes, lastHidden)
+                next = codes
+                enqueued += 1
+            }
+            collect()
+            if let row = pending {
+                let values = row.asArray(Int32.self)
+                rows.append(values)
+                tracker.observe(firstCode: values[0])
+                if tracker.done { break }
+                if let window = emitter.nextWindow(availableFrames: rows.count - n + 1, final: false) {
+                    let wav = vocode(window.start, window.end)
+                    asyncEval(wav)
+                    inFlight = (window, wav)
+                }
+            }
+            guard let next else { break }
+            pending = next
+        }
+        collect()
 
         Memory.clearCache()
 
-        guard delayedRows.count >= configuration.numCodebooks else {
-            throw AudioGenerationError.generationFailed("Higgs produced too few frames (\(delayedRows.count))")
+        guard rows.count >= n else {
+            throw AudioGenerationError.generationFailed("Higgs produced too few frames (\(rows.count))")
         }
-
-        let delayed = MLX.stacked(delayedRows, axis: 0).asType(.int32) // [L, N]
-        eval(delayed)
-        let rawCodes = higgsReverseDelayPattern(delayed) // [L-N+1, N]
-        var audio = codec.decode(rawCodes) // [T*960]
-        audio = applyFades(audio)
-        eval(audio)
+        if let window = emitter.nextWindow(availableFrames: rows.count - n + 1, final: true) {
+            inFlight = (window, vocode(window.start, window.end))
+            collect()
+        }
         Memory.clearCache()
-        return audio.asArray(Float.self)
-    }
-
-    private func applyFades(_ audio: MLXArray, fadeInMs: Float = 30, fadeOutMs: Float = 15) -> MLXArray {
-        var samples = audio.asArray(Float.self)
-        let sr = configuration.sampleRate
-        let nIn = Int(fadeInMs * Float(sr) / 1000.0)
-        let nOut = Int(fadeOutMs * Float(sr) / 1000.0)
-        if nIn > 0, samples.count > nIn {
-            for i in 0..<nIn { samples[i] *= Float(i) / Float(nIn) }
-        }
-        if nOut > 0, samples.count > nOut {
-            let start = samples.count - nOut
-            for i in 0..<nOut { samples[start + i] *= 1.0 - Float(i) / Float(nOut) }
-        }
-        return MLXArray(samples)
+        return output
     }
 
     // MARK: - Weight loading
@@ -471,6 +599,29 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
                 continue
             } else {
                 out[key] = value
+            }
+        }
+        // Fuse q/k/v and gate/up weights to match the fused Linear layers.
+        // Concatenating rows of [out, in] weights is exact.
+        let fusions: [(parts: [String], fused: String)] = [
+            (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], "self_attn.qkv_proj"),
+            (["mlp.gate_proj", "mlp.up_proj"], "mlp.gate_up_proj"),
+        ]
+        let layerPrefixes = Set(out.keys.compactMap { key -> String? in
+            guard key.hasPrefix("backbone.layers."), let range = key.range(of: ".self_attn.q_proj.weight") else { return nil }
+            return String(key[..<range.lowerBound])
+        })
+        // Quantized checkpoints pack each row on its own, so their scales and
+        // biases join the same way.
+        for prefix in layerPrefixes {
+            for fusion in fusions {
+                for tensor in ["weight", "scales", "biases"] {
+                    let keys = fusion.parts.map { "\(prefix).\($0).\(tensor)" }
+                    let parts = keys.compactMap { out[$0] }
+                    guard parts.count == keys.count else { continue }
+                    out["\(prefix).\(fusion.fused).\(tensor)"] = MLX.concatenated(parts, axis: 0)
+                    keys.forEach { out.removeValue(forKey: $0) }
+                }
             }
         }
         return out
@@ -517,7 +668,7 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
         let model = HiggsAudioModel(config)
 
         // Weights (single combined safetensors shard for this checkpoint).
-        let allWeights = try loadHiggsWeights(from: modelDir)
+        var allWeights = try loadHiggsWeights(from: modelDir)
 
         // TTS model weights (backbone + multimodal embedding + final norm).
         var sanitized = model.sanitize(allWeights)
@@ -525,16 +676,44 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
         // Codec weights (decode path), extracted from the same shard. The codec
         // is a child module of the model, so its keys are loaded together with
         // the rest under the ``codec.`` prefix.
-        let codecPrefix = "tied.embedding.modality_embeddings.0.model."
-        var codecRaw: [String: MLXArray] = [:]
-        for (k, v) in allWeights where k.hasPrefix(codecPrefix) {
-            codecRaw[String(k.dropFirst(codecPrefix.count))] = v
-        }
-        for (k, v) in HiggsAudioCodec.sanitize(codecRaw) {
+        for (k, v) in higgsCodecWeights(in: allWeights) where !HiggsAudioCodec.isEncoder(k) {
             sanitized["codec." + k] = v
+        }
+        model.codec.encoderWeights = {
+            higgsCodecWeights(in: try loadHiggsWeights(from: modelDir)).filter { HiggsAudioCodec.isEncoder($0.key) }
+        }
+
+        if let quantization = configJSON["quantization"] as? [String: Any],
+           let groupSize = quantization["group_size"] as? Int,
+           let bits = quantization["bits"] as? Int
+        {
+            let quantized = Set(sanitized.keys.filter { $0.hasSuffix(".scales") }.map { String($0.dropLast(7)) })
+            quantize(model: model) { path, _ in
+                quantized.contains(path) ? (groupSize, bits, .affine) : nil
+            }
         }
 
         try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+        // Drop the raw tensors before materializing the fused ones so peak
+        // memory stays near one copy of the weights.
+        allWeights = [:]
+        sanitized = [:]
+        // Every step reads all the weights, so memory bandwidth sets the speed:
+        // 8 bits read aloud about twice as fast as the 16 bits of the
+        // checkpoint. One layer at a time, so only one is ever in memory twice.
+        let bits = maximumBits ?? 8
+        if maximumBits != nil {
+            // The largest tensor by far, so while nothing else is loaded.
+            repack(model.backbone, bits: bits) { $0 == "embed_tokens" }
+            eval(model.backbone.embedTokens)
+            Memory.clearCache()
+        }
+        for layer in model.backbone.layers {
+            quantize(model: layer, groupSize: 64, bits: bits, filter: { _, module in !(module is Quantized) })
+            if maximumBits != nil { repack(layer, bits: bits) }
+            eval(layer)
+            Memory.clearCache()
+        }
         eval(model)
 
         // Tokenizer + special tokens.
@@ -543,6 +722,34 @@ public final class HiggsAudioModel: Module, SpeechGenerationModel, @unchecked Se
 
         return model
     }
+
+    /// Packs layers that take more than `bits` per weight into that many.
+    private static func repack(_ module: Module, bits: Int, where isIncluded: (String) -> Bool = { _ in true }) {
+        func unpacked(_ layer: any Quantized, _ weight: MLXArray, _ scales: MLXArray, _ biases: MLXArray?) -> MLXArray {
+            dequantized(weight, scales: scales, biases: biases, groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode)
+        }
+        let updates = module.leafModules().flattened().filter { isIncluded($0.0) }.compactMap { path, layer -> (String, Module)? in
+            switch layer {
+            case let layer as QuantizedLinear where layer.bits > bits:
+                (path, QuantizedLinear(
+                    weight: unpacked(layer, layer.weight, layer.scales, layer.biases), bias: layer.bias, bits: bits
+                ))
+            case let layer as QuantizedEmbedding where layer.bits > bits:
+                (path, QuantizedEmbedding(weight: unpacked(layer, layer.weight, layer.scales, layer.biases), bits: bits))
+            default: nil
+            }
+        }
+        module.update(modules: ModuleChildren.unflattened(updates))
+    }
+}
+
+private func higgsCodecWeights(in weights: [String: MLXArray]) -> [String: MLXArray] {
+    let prefix = "tied.embedding.modality_embeddings.0.model."
+    var raw: [String: MLXArray] = [:]
+    for (key, value) in weights where key.hasPrefix(prefix) {
+        raw[String(key.dropFirst(prefix.count))] = value
+    }
+    return HiggsAudioCodec.sanitize(raw)
 }
 
 private func loadHiggsWeights(from directory: URL) throws -> [String: MLXArray] {
@@ -553,4 +760,20 @@ private func loadHiggsWeights(from directory: URL) throws -> [String: MLXArray] 
         weights.merge(w) { _, new in new }
     }
     return weights
+}
+
+/// Identity of a prompt's reference prefix: which audio arrays (by object),
+/// their transcripts, and the resulting token length.
+private struct HiggsPrefixKey: Equatable {
+    let audio: [ObjectIdentifier]
+    let texts: [String?]
+    let length: Int
+}
+
+private struct HiggsPrefixCache {
+    let key: HiggsPrefixKey
+    /// Keeps the keyed arrays alive so their object identities stay unique.
+    let retained: [MLXArray]
+    /// Per-layer ``[keys, values]`` for the prefix.
+    let layers: [[MLXArray]]
 }

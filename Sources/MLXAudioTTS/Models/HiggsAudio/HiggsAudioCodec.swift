@@ -16,6 +16,7 @@
 
 import Foundation
 @preconcurrency import MLX
+import MLXAudioCore
 import MLXNN
 
 // MARK: - Snake activation
@@ -350,31 +351,24 @@ final class HiggsResidualVectorQuantizer: Module {
 // MARK: - Tokenizer (decode + encode path)
 
 /// Higgs Audio tokenizer: decode (tokens -> waveform) and encode (waveform ->
-/// tokens) paths. The encode path (acoustic encoder + HuBERT semantic model +
-/// fusion) is needed only for voice cloning.
+/// tokens) paths.
 final class HiggsAudioCodec: Module, @unchecked Sendable {
     let configuration: HiggsAudioConfig
 
-    // Decode path
+    /// Reads the encoder's weights. They take seven times the memory of the
+    /// decoder's and are needed once per recording, so ``encode(_:)`` loads
+    /// them and lets them go again.
+    var encoderWeights: (() throws -> [String: MLXArray])?
+
     @ModuleInfo(key: "quantizer") var quantizer: HiggsResidualVectorQuantizer
     @ModuleInfo(key: "fc2") var fc2: Linear
     @ModuleInfo(key: "acoustic_decoder") var acousticDecoder: HiggsAcousticDecoder
-
-    // Encode path (voice cloning)
-    @ModuleInfo(key: "acoustic_encoder") var acousticEncoder: HiggsAcousticEncoder
-    @ModuleInfo(key: "semantic_model") var semanticModel: HiggsSemanticModel
-    @ModuleInfo(key: "encoder_semantic") var encoderSemantic: HiggsSemanticConvNet
-    @ModuleInfo(key: "fc") var fc: Linear
 
     init(_ config: HiggsAudioConfig) {
         self.configuration = config
         self._quantizer.wrappedValue = HiggsResidualVectorQuantizer()
         self._fc2.wrappedValue = Linear(1024, 256, bias: true)
         self._acousticDecoder.wrappedValue = HiggsAcousticDecoder()
-        self._acousticEncoder.wrappedValue = HiggsAcousticEncoder()
-        self._semanticModel.wrappedValue = HiggsSemanticModel()
-        self._encoderSemantic.wrappedValue = HiggsSemanticConvNet()
-        self._fc.wrappedValue = Linear(1024, 1024, bias: true)
     }
 
     /// ``codes [T, 8]`` -> waveform ``[T*960]`` (float32).
@@ -388,50 +382,22 @@ final class HiggsAudioCodec: Module, @unchecked Sendable {
         return wav.asType(.float32)
     }
 
-    /// ``waveform [B, T, 1]`` float32 at 24 kHz -> ``[B, T', 8]`` int32 codes,
-    /// fusing the DAC acoustic features (24 kHz) with the HuBERT semantic
-    /// features (16 kHz) and residual-quantizing the result.
-    func encode(_ waveform: MLXArray) -> MLXArray {
-        let b = waveform.dim(0)
-        let t = waveform.dim(1)
-        let wav2d = waveform[0..., 0..., 0].asType(.float32) // [B, T]
-        let flat = wav2d.asArray(Float.self) // [B*T]
-
-        // 1. Sinc resample 24 kHz -> 16 kHz, per sample.
-        var rows: [[Float]] = []
-        for bi in 0..<b {
-            let row = Array(flat[(bi * t)..<((bi + 1) * t)])
-            rows.append(higgsSincResample(row, origFreq: configuration.sampleRate, newFreq: configuration.semanticSampleRate))
+    /// ``waveform [B, T, 1]`` float32 at 24 kHz -> ``[B, T', 8]`` int32 codes.
+    func encode(_ waveform: MLXArray) throws -> MLXArray {
+        defer { Memory.clearCache() }
+        guard let encoderWeights else {
+            throw AudioGenerationError.modelNotInitialized("Higgs encoder weights not found")
         }
-        let baseLen = rows.map { $0.count }.min() ?? 0
-        let pad = configuration.downsampleFactor / 2
-        let paddedLen = baseLen + 2 * pad
-        var audio16k = [Float](repeating: 0, count: b * paddedLen)
-        for bi in 0..<b {
-            for i in 0..<baseLen { audio16k[bi * paddedLen + pad + i] = rows[bi][i] }
-        }
-        let audio16kArr = MLXArray(audio16k).reshaped([b, paddedLen]).asType(.float32)
+        let encoder = HiggsAudioEncoder(configuration)
+        try encoder.update(parameters: ModuleParameters.unflattened(encoderWeights()), verify: .all)
+        let codes = quantizer.encode(encoder(waveform)) // [B, T', 8]
+        eval(codes)
+        return codes
+    }
 
-        // 2. Semantic features: HuBERT mean-over-hidden-states -> [::dsf] -> CNN.
-        var sem = semanticModel(audio16kArr) // [B, T16//320, 768]
-        let dsf = configuration.semanticDownsampleFactor
-        if dsf > 1 {
-            let frames = sem.dim(1)
-            let kept = Swift.stride(from: 0, to: frames, by: dsf).map { Int32($0) }
-            sem = MLX.take(sem, MLXArray(kept), axis: 1)
-        }
-        sem = encoderSemantic(sem) // [B, T', 768]
-
-        // 3. Acoustic features from the 24 kHz waveform.
-        let ac = acousticEncoder(waveform.asType(.float32)) // [B, T'', 256]
-
-        // 4. Truncate to a common frame count, fuse, project, quantize.
-        let tmin = Swift.min(sem.dim(1), ac.dim(1))
-        let semT = sem[0..., 0..<tmin, 0...]
-        let acT = ac[0..., 0..<tmin, 0...]
-        var emb = MLX.concatenated([acT, semT], axis: -1) // [B, tmin, 1024]
-        emb = fc(emb)
-        return quantizer.encode(emb) // [B, tmin, 8]
+    /// Whether a sanitized tensor belongs to ``HiggsAudioEncoder``.
+    static func isEncoder(_ key: String) -> Bool {
+        ["acoustic_encoder.", "semantic_model.", "encoder_semantic.", "fc."].contains { key.hasPrefix($0) }
     }
 
     /// Replicates the Python codec ``sanitize`` for BOTH the decode and encode
@@ -497,6 +463,69 @@ final class HiggsAudioCodec: Module, @unchecked Sendable {
             out["semantic_model.encoder.pos_conv_embed.conv.weight"] = w
         }
         return out
+    }
+}
+
+/// The encode path of the tokenizer (voice cloning): acoustic encoder, HuBERT
+/// semantic model and their fusion.
+final class HiggsAudioEncoder: Module {
+    let configuration: HiggsAudioConfig
+
+    @ModuleInfo(key: "acoustic_encoder") var acousticEncoder: HiggsAcousticEncoder
+    @ModuleInfo(key: "semantic_model") var semanticModel: HiggsSemanticModel
+    @ModuleInfo(key: "encoder_semantic") var encoderSemantic: HiggsSemanticConvNet
+    @ModuleInfo(key: "fc") var fc: Linear
+
+    init(_ config: HiggsAudioConfig) {
+        self.configuration = config
+        self._acousticEncoder.wrappedValue = HiggsAcousticEncoder()
+        self._semanticModel.wrappedValue = HiggsSemanticModel()
+        self._encoderSemantic.wrappedValue = HiggsSemanticConvNet()
+        self._fc.wrappedValue = Linear(1024, 1024, bias: true)
+    }
+
+    /// ``waveform [B, T, 1]`` float32 at 24 kHz -> ``[B, T', 1024]``, fusing the
+    /// DAC acoustic features (24 kHz) with the HuBERT semantic features (16 kHz).
+    func callAsFunction(_ waveform: MLXArray) -> MLXArray {
+        let b = waveform.dim(0)
+        let t = waveform.dim(1)
+        let wav2d = waveform[0..., 0..., 0].asType(.float32) // [B, T]
+        let flat = wav2d.asArray(Float.self) // [B*T]
+
+        // 1. Sinc resample 24 kHz -> 16 kHz, per sample.
+        var rows: [[Float]] = []
+        for bi in 0..<b {
+            let row = Array(flat[(bi * t)..<((bi + 1) * t)])
+            rows.append(higgsSincResample(row, origFreq: configuration.sampleRate, newFreq: configuration.semanticSampleRate))
+        }
+        let baseLen = rows.map { $0.count }.min() ?? 0
+        let pad = configuration.downsampleFactor / 2
+        let paddedLen = baseLen + 2 * pad
+        var audio16k = [Float](repeating: 0, count: b * paddedLen)
+        for bi in 0..<b {
+            for i in 0..<baseLen { audio16k[bi * paddedLen + pad + i] = rows[bi][i] }
+        }
+        let audio16kArr = MLXArray(audio16k).reshaped([b, paddedLen]).asType(.float32)
+
+        // 2. Semantic features: HuBERT mean-over-hidden-states -> [::dsf] -> CNN.
+        var sem = semanticModel(audio16kArr) // [B, T16//320, 768]
+        let dsf = configuration.semanticDownsampleFactor
+        if dsf > 1 {
+            let frames = sem.dim(1)
+            let kept = Swift.stride(from: 0, to: frames, by: dsf).map { Int32($0) }
+            sem = MLX.take(sem, MLXArray(kept), axis: 1)
+        }
+        sem = encoderSemantic(sem) // [B, T', 768]
+
+        // 3. Acoustic features from the 24 kHz waveform.
+        let ac = acousticEncoder(waveform.asType(.float32)) // [B, T'', 256]
+
+        // 4. Truncate to a common frame count, fuse, project, quantize.
+        let tmin = Swift.min(sem.dim(1), ac.dim(1))
+        let semT = sem[0..., 0..<tmin, 0...]
+        let acT = ac[0..., 0..<tmin, 0...]
+        var emb = MLX.concatenated([acT, semT], axis: -1) // [B, tmin, 1024]
+        return fc(emb)
     }
 }
 

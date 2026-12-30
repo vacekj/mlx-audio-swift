@@ -136,3 +136,105 @@ func higgsSamplerStep(
     }
     return codes
 }
+
+/// Host-side stop detection for the delayed sampler, fed one row at a time
+/// (possibly a row behind the GPU). Mirrors ``higgsSamplerStep``: no check
+/// during the ``numCodebooks`` delay rows; once codebook 0 emits EOC the
+/// remaining codebooks drain for ``numCodebooks - 2`` more rows.
+struct HiggsStopTracker {
+    let numCodebooks: Int
+    let eocId: Int32
+    private(set) var rows = 0
+    private(set) var done = false
+    private var countdown: Int? = nil
+
+    init(numCodebooks: Int, eocId: Int32) {
+        self.numCodebooks = numCodebooks
+        self.eocId = eocId
+    }
+
+    mutating func observe(firstCode: Int32) {
+        defer { rows += 1 }
+        guard !done, rows >= numCodebooks else { return }
+        if let cd = countdown {
+            countdown = cd - 1
+            if cd - 1 <= 0 { done = true }
+        } else if firstCode == eocId {
+            if numCodebooks <= 2 { done = true } else { countdown = numCodebooks - 2 }
+        }
+    }
+}
+
+/// Cuts raw codec frames into streamed waveform pieces. Each window is
+/// decoded with ``contextFrames`` of neighbours on both sides (the acoustic
+/// decoder is non-causal) and only its own span is kept, so the joined
+/// pieces match a whole-utterance decode. Applies the 30 ms fade-in to the
+/// first piece and the 15 ms fade-out to the last.
+struct HiggsStreamEmitter {
+    let streamFrames: Int
+    let contextFrames: Int
+    let sampleRate: Int
+    private(set) var emittedFrames = 0
+
+    init(streamFrames: Int, contextFrames: Int, sampleRate: Int) {
+        self.streamFrames = streamFrames
+        self.contextFrames = contextFrames
+        self.sampleRate = sampleRate
+    }
+
+    /// A codec window to vocode: decode raw frames `[start, end)` and keep
+    /// frames `[keepFrom, keepTo)` of the result.
+    struct Window {
+        let start: Int, end: Int, keepFrom: Int, keepTo: Int
+        let fadeIn: Bool, fadeOut: Bool
+    }
+
+    /// The next window to decode, if enough frames are banked (or, when
+    /// `final`, whatever is left). Advances past it.
+    /// - Parameter availableFrames: raw frames whose every codebook is known.
+    mutating func nextWindow(availableFrames: Int, final: Bool) -> Window? {
+        let available = max(0, availableFrames)
+        let end: Int
+        if final {
+            end = available
+        } else {
+            guard streamFrames != .max,
+                  available - emittedFrames >= streamFrames + contextFrames
+            else { return nil }
+            end = emittedFrames + streamFrames
+        }
+        guard end > emittedFrames else { return nil }
+        let window = Window(
+            start: max(0, emittedFrames - contextFrames),
+            end: final ? end : min(available, end + contextFrames),
+            keepFrom: emittedFrames,
+            keepTo: end,
+            fadeIn: emittedFrames == 0,
+            fadeOut: final
+        )
+        emittedFrames = end
+        return window
+    }
+
+    /// Cuts a decoded window down to its own span and applies the fades.
+    func piece(of window: Window, waveform wav: [Float]) -> [Float] {
+        let hop = wav.count / (window.end - window.start)
+        var piece = Array(wav[(window.keepFrom - window.start) * hop ..< (window.keepTo - window.start) * hop])
+        if window.fadeIn {
+            let nIn = min(piece.count, sampleRate * 30 / 1000)
+            for i in 0 ..< nIn { piece[i] *= Float(i) / Float(nIn) }
+        }
+        if window.fadeOut {
+            let nOut = min(piece.count, sampleRate * 15 / 1000)
+            let start = piece.count - nOut
+            for i in 0 ..< nOut { piece[start + i] *= 1 - Float(i) / Float(nOut) }
+        }
+        return piece
+    }
+
+    /// Synchronous convenience: plan, decode and cut in one call.
+    mutating func take(availableFrames: Int, final: Bool, decode: (Int, Int) -> [Float]) -> [Float]? {
+        guard let window = nextWindow(availableFrames: availableFrames, final: final) else { return nil }
+        return piece(of: window, waveform: decode(window.start, window.end))
+    }
+}

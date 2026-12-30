@@ -382,12 +382,12 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         let startTime = Date()
         let cache = talker.makeCache()
         var generatedCodes = [MLXArray]()
-        var generatedCodebookTokens = [Int]()
         let eosTokenId = talkerConfig.codecEosTokenId
 
         // Suppress special tokens
-        let suppressTokens = (talkerConfig.vocabSize - 1024 ..< talkerConfig.vocabSize)
-            .filter { $0 != eosTokenId }
+        let vocabulary = MLXArray(Int32(0) ..< Int32(talkerConfig.vocabSize)).reshaped(1, -1)
+        let suppressedTokens = (vocabulary .>= Int32(talkerConfig.vocabSize - 1024)) .&& (vocabulary .!= Int32(eosTokenId))
+        var seenTokens = MLXArray.zeros([1, talkerConfig.vocabSize], type: Bool.self)
 
         // Streaming decode state
         let codecTokenRateHz = 12.5
@@ -396,7 +396,6 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
         var trailingIdx = 0
         var inputEmbeds = inputEmbedsInit
-        let eosTokenArray = MLXArray([Int32(eosTokenId)]).reshaped(1, 1)
         let codeCache = talker.codePredictor.makeCache()
 
         if onAudioChunk != nil {
@@ -408,8 +407,9 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
         }
 
-        for step in 0 ..< effectiveMaxTokens {
-            try Task.checkCancellation()
+        /// Queues the work for one frame of codes. Nothing waits for it here, so
+        /// the next frame is put together while the GPU is busy with this one.
+        func nextFrame() -> (token: MLXArray, codes: MLXArray) {
             // Forward pass through talker
             let (logits, hidden) = talker(inputEmbeds, cache: cache)
 
@@ -420,14 +420,12 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                 topP: topP,
                 topK: topK,
                 repetitionPenalty: repetitionPenalty,
-                generatedTokens: generatedCodebookTokens,
-                suppressTokens: suppressTokens,
+                seenTokens: seenTokens,
+                suppressedTokens: suppressedTokens,
                 eosTokenId: eosTokenId,
                 minP: minP
             )
-
-            // Defer sync to the eval boundary with inputEmbeds.
-            let isEOS = nextToken .== eosTokenArray
+            seenTokens = seenTokens .|| (vocabulary .== nextToken)
 
             // Generate remaining codebook tokens with code predictor
             var codeTokens = [nextToken]
@@ -477,14 +475,23 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
 
             inputEmbeds = textEmbed + codecEmbed
-            eval(inputEmbeds, isEOS)
+            asyncEval(inputEmbeds, allCodes, nextToken, seenTokens)
+            return (nextToken, allCodes)
+        }
 
-            let tokenId = Int(nextToken[0, 0].item(Int32.self))
+        try GenerationCheckpoint.pass()
+        var frame = nextFrame()
+        for step in 0 ..< effectiveMaxTokens {
+            try GenerationCheckpoint.pass()
+            let (nextToken, allCodes) = frame
+            // One frame too many when this one turns out to be the end.
+            if step + 1 < effectiveMaxTokens { frame = nextFrame() }
+
+            let tokenId = Int(nextToken.item(Int32.self))
             onToken?(tokenId)
-            if isEOS.item(Bool.self) {
+            if tokenId == eosTokenId {
                 break
             }
-            generatedCodebookTokens.append(tokenId)
             generatedCodes.append(allCodes)
 
             // Streaming: decode and yield audio chunks during generation
@@ -981,33 +988,25 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         topP: Float = 1.0,
         topK: Int = 50,
         repetitionPenalty: Float = 1.0,
-        generatedTokens: [Int]? = nil,
-        suppressTokens: [Int]? = nil,
+        seenTokens: MLXArray? = nil,
+        suppressedTokens: MLXArray? = nil,
         eosTokenId: Int? = nil,
         minP: Float = 0.0
     ) -> MLXArray {
         var logitsSlice = logits[0..., (-1)..., 0...].squeezed(axis: 1) // [batch, vocab_size]
 
-        // Suppress tokens by setting to -inf
-        if let suppress = suppressTokens, !suppress.isEmpty {
-            let suppressArr = MLXArray(suppress.map { Int32($0) }).reshaped(1, -1)
-            let negInf = MLXArray.full([1, suppress.count], values: MLXArray(-Float.infinity), dtype: logitsSlice.dtype)
-            logitsSlice = putAlong(logitsSlice, suppressArr, values: negInf, axis: -1)
+        if let suppressedTokens {
+            logitsSlice = which(suppressedTokens, MLXArray(-Float.infinity).asType(logitsSlice.dtype), logitsSlice)
         }
 
         // Repetition penalty
-        if let tokens = generatedTokens, !tokens.isEmpty, repetitionPenalty != 1.0 {
-            let unique = Array(Set(tokens)).filter { $0 < logitsSlice.dim(-1) }
-            if !unique.isEmpty {
-                let tokenIds = MLXArray(unique.map { Int32($0) }).reshaped(1, -1)
-                let selected = takeAlong(logitsSlice, tokenIds, axis: -1)
-                let penalized = which(
-                    selected .< 0,
-                    selected * repetitionPenalty,
-                    selected / repetitionPenalty
-                )
-                logitsSlice = putAlong(logitsSlice, tokenIds, values: penalized, axis: -1)
-            }
+        if let seenTokens, repetitionPenalty != 1.0 {
+            let penalized = which(
+                logitsSlice .< 0,
+                logitsSlice * repetitionPenalty,
+                logitsSlice / repetitionPenalty
+            )
+            logitsSlice = which(seenTokens, penalized, logitsSlice)
         }
 
         // Greedy if temperature 0
@@ -1125,8 +1124,9 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         }
 
         // Sanitize and load talker weights
-        let talkerWeights = Qwen3TTSTalkerForConditionalGeneration.sanitize(weights: allWeights)
-        let talkerPairs = talkerWeights.map { ($0.key, $0.value) }
+        var talkerWeights = Qwen3TTSTalkerForConditionalGeneration.sanitize(weights: allWeights)
+        let speakerWeights = config.ttsModelType == "base" ? Qwen3TTSSpeakerEncoder.sanitize(weights: allWeights) : [:]
+        allWeights = [:]
 
         // Quantized checkpoints store packed weights and companion .scales tensors.
         // Convert talker Linear layers before loading those tensors.
@@ -1145,7 +1145,19 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
         }
 
-        try model.talker.update(parameters: ModuleParameters.unflattened(talkerPairs), verify: .all)
+        try model.talker.update(parameters: ModuleParameters.unflattened(talkerWeights), verify: .all)
+        // Nothing but the model may hold on to the weights while they're read
+        // and converted, or they'd be in memory twice.
+        talkerWeights = [:]
+        // Quantized checkpoints keep the text embedding at 16 bits, a third of
+        // their size. It is only ever looked up, so 8 bits lose nothing audible.
+        if config.quantization != nil {
+            quantize(model: model.talker) { path, module in
+                path == "model.text_embedding" && !(module is Quantized) ? (64, 8, .affine) : nil
+            }
+            eval(model.talker.model.textEmbedding)
+            Memory.clearCache()
+        }
         eval(model.talker.parameters())
 
         // Generate tokenizer.json if missing (Qwen3-TTS ships without it)
@@ -1183,7 +1195,8 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         let speechTokenizerPath = modelDir.appendingPathComponent("speech_tokenizer")
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: speechTokenizerPath.path, isDirectory: &isDir), isDir.boolValue {
-            try loadSpeechTokenizer(model: model, path: speechTokenizerPath)
+            // Only base models take a recording to encode.
+            try loadSpeechTokenizer(model: model, path: speechTokenizerPath, encodes: config.ttsModelType == "base")
         } else if fm.fileExists(atPath: speechTokenizerPath.path) {
             // speech_tokenizer exists but is not a directory — stale cache
             // Remove the entire model cache so it re-downloads cleanly next time
@@ -1198,7 +1211,6 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
         // Load speaker encoder for base models when available
         if config.ttsModelType == "base" {
-            let speakerWeights = Qwen3TTSSpeakerEncoder.sanitize(weights: allWeights)
             if !speakerWeights.isEmpty {
                 if let speakerEncoder = model.speakerEncoder {
                     let speakerPairs = speakerWeights.map { ($0.key, $0.value) }
@@ -1217,7 +1229,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         return model
     }
 
-    private static func loadSpeechTokenizer(model: Qwen3TTSModel, path: URL) throws {
+    private static func loadSpeechTokenizer(model: Qwen3TTSModel, path: URL, encodes: Bool) throws {
         // Load config — fall back to defaults if config.json is missing
         let tokenizerConfig: Qwen3TTSTokenizerConfig
         let configPath = path.appendingPathComponent("config.json")
@@ -1229,7 +1241,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             tokenizerConfig = try JSONDecoder().decode(Qwen3TTSTokenizerConfig.self, from: defaultJson)
         }
 
-        let speechTokenizer = Qwen3TTSSpeechTokenizer(config: tokenizerConfig)
+        let speechTokenizer = Qwen3TTSSpeechTokenizer(config: tokenizerConfig, encodes: encodes)
 
         // Load weights
         var tokenizerWeights = [String: MLXArray]()
@@ -1240,10 +1252,13 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         }
 
         if !tokenizerWeights.isEmpty {
-            let sanitized = Qwen3TTSSpeechTokenizer.sanitize(weights: tokenizerWeights)
-            let pairs = sanitized.map { ($0.key, $0.value) }
-            try speechTokenizer.update(parameters: ModuleParameters.unflattened(pairs), verify: .all)
+            var sanitized = Qwen3TTSSpeechTokenizer.sanitize(weights: tokenizerWeights)
+                .filter { encodes || !$0.key.hasPrefix("encoder_model.") }
+            try speechTokenizer.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+            tokenizerWeights = [:]
+            sanitized = [:]
             eval(speechTokenizer.parameters())
+            Memory.clearCache()
         }
 
         model.speechTokenizer = speechTokenizer

@@ -13,6 +13,19 @@ public struct ModelDownloadProgress: Sendable, Equatable {
         self.totalBytes = totalBytes
     }
 
+    /// Reads a Hub snapshot's aggregate progress.
+    ///
+    /// Goes through `fractionCompleted` because a parent `Progress` only adds a
+    /// child to `completedUnitCount` once that child finishes. For a repo with
+    /// one multi-gigabyte weights file that reads as 0% until the very end.
+    public init(_ progress: Progress) {
+        let total = progress.totalUnitCount
+        self.init(
+            completedBytes: Int64(min(1, max(0, progress.fractionCompleted)) * Double(max(0, total))),
+            totalBytes: total
+        )
+    }
+
     /// 0...1, or 0 when the total isn't known yet.
     public var fraction: Double {
         guard totalBytes > 0 else { return 0 }
@@ -73,6 +86,11 @@ public enum ModelUtils {
         return cache.repoDirectory(repo: repoID, kind: .model)
     }
 
+    /// ``repoDirectory(forRepoId:cache:)`` against a specific cache root.
+    public static func repoDirectory(forRepoId repoId: String, cacheDirectory: URL) -> URL? {
+        repoDirectory(forRepoId: repoId, cache: HubCache(cacheDirectory: cacheDirectory))
+    }
+
     /// Whether a repo is cached, and whether that cache is usable.
     ///
     /// Deliberately stricter than "the snapshots directory is non-empty": an
@@ -104,23 +122,6 @@ public enum ModelUtils {
             requiredExtension: requiredExtension,
             cache: HubCache(cacheDirectory: cacheDirectory)
         )
-    }
-
-    /// Bytes of a repo already fetched into partially-downloaded blobs.
-    ///
-    /// The Hub client resumes an interrupted transfer with a `Range` request
-    /// into `blobs/<etag>.incomplete`, and its own progress only counts bytes
-    /// pulled in the current session. Adding these makes a resumed download's
-    /// progress continue where it stopped instead of restarting near zero.
-    public static func incompleteBytes(forRepoId repoId: String, cache: HubCache = .default) -> Int64 {
-        guard let repoDir = repoDirectory(forRepoId: repoId, cache: cache) else { return 0 }
-        let blobs = repoDir.appendingPathComponent("blobs")
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: blobs, includingPropertiesForKeys: [.fileSizeKey]
-        ) else { return 0 }
-        return files
-            .filter { $0.pathExtension == "incomplete" }
-            .reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
     }
 
     /// On-disk byte size of a repo's cache entry, measured from `blobs/` where
@@ -180,17 +181,13 @@ public enum ModelUtils {
         guard let repoID = Repo.ID(rawValue: repoId) else {
             throw ModelUtilsError.invalidRepository(repoId)
         }
-        // Bytes already on disk from an interrupted attempt. The Hub client's
-        // progress starts from zero for those files even though it resumes
-        // them, so carry the offset to keep a resumed bar where it left off.
-        let carried = incompleteBytes(forRepoId: repoId, cache: cache)
         return try await resolveOrDownloadModel(
             client: makeClient(hfToken: hfToken, cache: cache),
             cache: cache,
             repoID: repoID,
             requiredExtension: requiredExtension,
             additionalMatchingPatterns: additionalMatchingPatterns,
-            progressHandler: progressHandler.map { adaptProgress($0, carriedBytes: carried) }
+            progressHandler: progressHandler.map { adaptProgress($0) }
         )
     }
 
@@ -279,10 +276,8 @@ public enum ModelUtils {
         // the app's cache management (sizes/delete) sees the real model.
         let snapshotDir: URL
         do {
-            snapshotDir = try await client.downloadSnapshot(
+            snapshotDir = try await client.downloadSnapshotOverXet(
                 of: repoID,
-                kind: .model,
-                revision: "main",
                 matching: patterns,
                 progressHandler: progressHandler
             )
@@ -334,18 +329,9 @@ public enum ModelUtils {
     /// Bridges the Hub client's main-actor `Progress` callbacks onto the
     /// `Sendable` value type callers actually want.
     private static func adaptProgress(
-        _ handler: @escaping @Sendable (ModelDownloadProgress) -> Void,
-        carriedBytes: Int64
+        _ handler: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) -> @MainActor @Sendable (Progress) -> Void {
-        { progress in
-            let total = progress.totalUnitCount
-            handler(
-                ModelDownloadProgress(
-                    completedBytes: min(total, progress.completedUnitCount + carriedBytes),
-                    totalBytes: total
-                )
-            )
-        }
+        { progress in handler(ModelDownloadProgress(progress)) }
     }
 
     private static func normalizedExtension(_ requiredExtension: String) -> String {
@@ -401,11 +387,26 @@ public enum ModelUtils {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: snapshot, includingPropertiesForKeys: [.fileSizeKey]
         ) else { return false }
-        return files.contains { file in
-            guard file.pathExtension == requiredExtension else { return false }
-            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            return size > 0
+        func nonEmpty(_ file: URL) -> Bool {
+            ((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 0
         }
+        guard files.contains(where: { $0.pathExtension == requiredExtension && nonEmpty($0) }) else {
+            return false
+        }
+        // A sharded checkpoint names its weight files in an index. A download
+        // interrupted after a small sibling file (e.g. `codec.safetensors`)
+        // landed would otherwise pass the check above with the real weights
+        // still missing.
+        for index in files where index.lastPathComponent.hasSuffix(".\(requiredExtension).index.json") {
+            guard let data = try? Data(contentsOf: index),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let weightMap = json["weight_map"] as? [String: String]
+            else { continue }
+            for shard in Set(weightMap.values) {
+                guard nonEmpty(snapshot.appendingPathComponent(shard)) else { return false }
+            }
+        }
+        return true
     }
 }
 

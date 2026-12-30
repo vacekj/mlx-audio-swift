@@ -269,10 +269,8 @@ public extension Mimi {
         }
 
         let client = HubClient(cache: cache)
-        let snapshotDir = try await client.downloadSnapshot(
+        let snapshotDir = try await client.downloadSnapshotOverXet(
             of: repoID,
-            kind: .model,
-            revision: "main",
             matching: [filename],
             progressHandler: progressHandler
         )

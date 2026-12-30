@@ -968,6 +968,9 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
     }
 
     /// Incrementally decode only new codec tokens.
+    ///
+    /// Each stage is evaluated on its own. As one graph the stages' buffers would
+    /// all be in memory together, over a gigabyte for two seconds of sound.
     func streamingStep(_ codes: MLXArray) -> MLXArray {
         if transformerCache == nil {
             transformerCache = preTransformer.makeCache()
@@ -982,6 +985,7 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
 
         for layer in upsample {
             hidden = layer.step(hidden)
+            eval(hidden)
         }
 
         var wav = hidden
@@ -992,6 +996,7 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
             for layer in decoder[1 ..< (decoder.count - 2)] {
                 if let block = layer as? DecoderBlock {
                     wav = block.step(wav)
+                    eval(wav)
                 }
             }
         }
@@ -1030,7 +1035,8 @@ final class Qwen3TTSSpeechTokenizer: Module {
     @ModuleInfo var decoder: Qwen3TTSSpeechTokenizerDecoder
     @ModuleInfo(key: "encoder_model") var encoderModel: Qwen3TTSSpeechTokenizerEncoder?
 
-    init(config: Qwen3TTSTokenizerConfig) {
+    /// - Parameter encodes: whether to make room for the encoder, a third of the weights.
+    init(config: Qwen3TTSTokenizerConfig, encodes: Bool = true) {
         self.config = config
         self.decodeUpsampleRate = config.decodeUpsampleRate
         let decoderConfig = config.decoderConfig ?? {
@@ -1038,7 +1044,7 @@ final class Qwen3TTSSpeechTokenizer: Module {
             return try! JSONDecoder().decode(Qwen3TTSTokenizerDecoderConfig.self, from: json)
         }()
         _decoder.wrappedValue = Qwen3TTSSpeechTokenizerDecoder(config: decoderConfig)
-        if let encoderConfig = config.encoderConfig {
+        if encodes, let encoderConfig = config.encoderConfig {
             _encoderModel.wrappedValue = Qwen3TTSSpeechTokenizerEncoder(
                 config: encoderConfig,
                 validNumQuantizers: config.encoderValidNumQuantizers

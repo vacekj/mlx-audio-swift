@@ -813,7 +813,7 @@ public final class FishSpeechModel: Module, SpeechGenerationModel, @unchecked Se
         generatedSteps.reserveCapacity(semanticBudget)
 
         for _ in 0 ..< semanticBudget {
-            try Task.checkCancellation()
+            try GenerationCheckpoint.pass()
             let semanticToken = try sampleSemantic(
                 logits: logits,
                 previousSemanticTokens: previousSemanticTokens,
